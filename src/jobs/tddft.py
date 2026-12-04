@@ -1,7 +1,7 @@
 
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdDistGeom
-from pyscf import gto, dft, tddft
+from pyscf import gto, dft
 from pyscf.lib import logger
 from pyscf.tools import cubegen
 from pyscf.geomopt.geometric_solver import optimize
@@ -424,6 +424,16 @@ def get_max_memory_mb():
     return int(psutil.virtual_memory().available / 1024**2 * 0.8)
 
 
+def free_gpu_memory():
+    """Hand this calculation's device memory back before the next one starts."""
+    
+    import gc
+    import cupy
+
+    gc.collect()
+    cupy.get_default_memory_pool().free_all_blocks()
+
+
 def create_pyscf_mol(coordinates, basis="ccpvdz"):
     """Create a PySCF molecule object with the optimised geometry.
 
@@ -468,50 +478,54 @@ def calculate_excited_states(mol, nstates=10, xc="b3lyp", use_gpu=False, timings
 
     # First run DFT calculation.
     dft_started = perf_counter()
-    mf = dft.RKS(mol)
-    mf.xc = xc
-    mf = mf.density_fit()
-    mf.verbose = logger.WARN
-
-    # Move to GPU if requested.
     if use_gpu:
-        mf = mf.to_gpu()
+        # Build the mean-field object on the GPU from the outset.
+        from gpu4pyscf.dft import rks
+
+        mf = rks.RKS(mol, xc=xc).density_fit()
+    else:
+        mf = dft.RKS(mol)
+        mf.xc = xc
+        mf = mf.density_fit()
+    mf.verbose = logger.WARN
 
     print("  Computing ground state DFT...", flush=True)
     mf.kernel()
 
-    # Move back to CPU if GPU was used.
-    if use_gpu:
-        mf = mf.to_cpu()
-
     # Check if SCF converged.
     if not mf.converged:
         print("  Failed: ground state DFT did not converge.", flush=True)
+        if use_gpu:
+            free_gpu_memory()
         return None, None
     if timings is not None:
         timings.append(('Ground state DFT', perf_counter() - dft_started))
 
-    # Run TD-DFT calculation for excited states.
+    # Run TD-DFT calculation for excited states. Build it straight from the mean-field
+    # object we just converged, so it is created on whichever device that ran on and
+    # reuses the ground state's density-fitting integrals.
     tddft_started = perf_counter()
-    td = tddft.TDDFT(mf)
+    td = mf.TDDFT()
     td.verbose = logger.WARN
     td.nstates = nstates
 
-    # Move to GPU if requested.
     if use_gpu:
         from gpu4pyscf.lib.cupy_helper import get_avail_mem
 
-        td = td.to_gpu()
-        # td.max_memory sizes Davidson's GPU bookkeeping matrices, which grow as
-        # O(max_space^2), so only give it a quarter of what's free, not all of it.
+        # max_memory bounds the Davidson trial space, which gpu4pyscf keeps on the GPU, so
+        # it has to be sized from the device and not from mol.max_memory's host figure.
+        # Read here it already accounts for the ground state's resident integrals.
         td.max_memory = get_avail_mem() / 1024**2 * 0.25
 
     print("  Computing TD-DFT excited states...", flush=True)
     td.kernel()
 
-    # Move back to CPU if GPU was used.
+    # Move back to CPU if GPU was used, now that only the amplitudes are still needed, and
+    # release the device memory so the next conformer starts from a clean card.
     if use_gpu:
         td = td.to_cpu()
+        mf = mf.to_cpu()
+        free_gpu_memory()
     if timings is not None:
         timings.append(('TD-DFT', perf_counter() - tddft_started))
 
@@ -594,6 +608,7 @@ def select_conformer_by_dft_sp(conformers, basis="6-31g*", xc="b3lyp", use_gpu=F
         mf.kernel()
         if use_gpu:
             mf = mf.to_cpu()
+            free_gpu_memory()
         if mf.converged and mf.e_tot < best_energy:
             best_energy = mf.e_tot
             best_coords = coords

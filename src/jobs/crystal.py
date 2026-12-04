@@ -7,7 +7,7 @@ from pymatgen.analysis.dimensionality import get_structure_components
 from pymatgen.analysis.local_env import JmolNN
 from pymatgen.core import Molecule, Structure
 from pymatgen.core.operations import SymmOp
-from pymatgen.io.cif import CifParser
+from pymatgen.io.cif import CifParser, str2float
 from pymatgen.symmetry.analyzer import PointGroupAnalyzer, SpacegroupAnalyzer
 
 # How far an atom may sit from where it is expected and still count as the same atom, in Angstroms.
@@ -211,7 +211,8 @@ def get_crystal_data(cif_path):
     site_disorder_groups = raw_block.get("_atom_site_disorder_group", ["."] * len(site_labels)) # Get the disorder group, or use "." if not present.
     site_occupancies = raw_block.get("_atom_site_occupancy", ["1"] * len(site_labels)) # Get the occupancy, or use 1 if not present.
     label_to_group = dict(zip(site_labels, site_disorder_groups))
-    group_to_occ = {g: float(o) for l, g, o in zip(site_labels, site_disorder_groups, site_occupancies) if g not in (".", "0")}
+    # Occupancies may carry a standard uncertainty, as in "0.823(11)", which float() rejects.
+    group_to_occ = {g: str2float(o) for l, g, o in zip(site_labels, site_disorder_groups, site_occupancies) if g not in (".", "0")}
 
     # Tag each site in the fully-expanded structure with its disorder group via its label.
     site_groups = [label_to_group.get(site.label, ".") for site in structure]
