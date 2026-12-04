@@ -1,7 +1,9 @@
 """Build the static Thomas–Fermi–Dirac correction for a molecular crystal."""
 
+from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 import json
+from threading import Lock, get_ident
 
 import h5py
 import numpy as np
@@ -402,50 +404,67 @@ def integrate_V_otimes(molecule, C_o, environment, grid_level):
     ao_loc = molecule.ao_loc_nr()
     ao_cutoff = 1e-14
 
-    # Keep only one batch of AO values in memory, including when adding the nuclear grids.
+    # Each batch adds Φᵀ diag(w v_otimes) Φ and touches nothing else, so the batches run in parallel
+    # with a matrix each, summed at the end. Keep OMP serial inside, since every batch calls BLAS.
+    n_workers = max(1, lib.num_threads())
+    buffers = {}
+    buffers_lock = Lock()
+
+    def buffer_of_thread():
+        with buffers_lock:
+            return buffers.setdefault(get_ident(), np.zeros((molecule.nao, molecule.nao)))
+
+    def accumulate(bounds):
+        start, stop = bounds
+        r, w = positions[start:stop], weights[start:stop]
+        ao = molecule.eval_gto('GTOval_sph', r, ao_loc=ao_loc, cutoff=ao_cutoff)
+        # Points with negligible active AO weight contribute negligibly to the AO matrix.
+        keep = np.einsum('pi,pi->p', ao, ao) > 1e-20
+        if not keep.any():
+            return
+        if not keep.all():
+            r, w, ao = r[keep], w[keep], ao[keep]
+
+        # Sum the spin-summed densities before taking the fractional powers.
+        # The neighbour scores are only used to choose which densities enter this sum.
+        occupied = lib.dot(ao, C_o)
+        n_alpha = 2 * np.einsum('pi,pi->p', occupied.conj(), occupied).real
+        n_env = np.zeros_like(n_alpha)
+        for neighbour, C_o_neighbour, R_alpha_gamma, tau_alpha_gamma in environment:
+            # u = R_alpha_gamma^(-1) (r - tau_alpha_gamma) in the neighbour's saved AO frame.
+            u = (r - tau_alpha_gamma) @ R_alpha_gamma
+            screen = make_screen_index(neighbour, u, cutoff=ao_cutoff)
+            shells = screen.any(axis=0)
+            if not shells.any():
+                continue
+            ao_neighbour = neighbour.eval_gto('GTOval_sph', u, non0tab=screen,
+                                             ao_loc=ao_locations[neighbour])
+            # Leave exactly screened shells out of the orbital contraction when most are zero.
+            if 2 * shells.sum() < len(shells):
+                active_aos = shells[ao_shells[neighbour]]
+                occupied = lib.dot(ao_neighbour[:, active_aos], C_o_neighbour[active_aos])
+            else:
+                occupied = lib.dot(ao_neighbour, C_o_neighbour)
+            n_env += 2 * np.einsum('pi,pi->p', occupied.conj(), occupied).real
+
+        v_otimes = tfd_potential(n_alpha, n_env, -DIRAC_EXCHANGE)
+        # Add Φᵀ diag(w v_otimes) Φ, with Φ[p, μ] = φ_μ(r_p) for this batch.
+        lib.ddot(ao.T, (w * v_otimes)[:, None] * ao, c=buffer_of_thread(), beta=1.0)
+
+    # Keep only one expanded nuclear grid in memory, sized so that every worker gets batches.
     grids = [(grid.coords, weights)]
-    for start, stop in lib.prange(0, len(nuclei), 8):
+    for start, stop in lib.prange(0, len(nuclei), 8 * n_workers):
         # Each entry here holds centres, so the translated points can be made a batch at a time.
         grids.append((nuclei[start:stop], None))
-    for positions, weights in grids:
-        if weights is None:
-            weights = np.tile(nuclear_weights, len(positions))
-            positions = (positions[:, None, :] + nuclear_positions[None, :, :]).reshape(-1, 3)
-        for start, stop in lib.prange(0, len(weights), 4096):
-            r, w = positions[start:stop], weights[start:stop]
-            ao = molecule.eval_gto('GTOval_sph', r, ao_loc=ao_loc, cutoff=ao_cutoff)
-            # Points with negligible active AO weight contribute negligibly to the AO matrix.
-            keep = np.einsum('pi,pi->p', ao, ao) > 1e-20
-            if not keep.any():
-                continue
-            if not keep.all():
-                r, w, ao = r[keep], w[keep], ao[keep]
-
-            # Sum the spin-summed densities before taking the fractional powers.
-            # The neighbour scores are only used to choose which densities enter this sum.
-            occupied = lib.dot(ao, C_o)
-            n_alpha = 2 * np.einsum('pi,pi->p', occupied.conj(), occupied).real
-            n_env = np.zeros_like(n_alpha)
-            for neighbour, C_o_neighbour, R_alpha_gamma, tau_alpha_gamma in environment:
-                # u = R_alpha_gamma^(-1) (r - tau_alpha_gamma) in the neighbour's saved AO frame.
-                u = (r - tau_alpha_gamma) @ R_alpha_gamma
-                screen = make_screen_index(neighbour, u, cutoff=ao_cutoff)
-                shells = screen.any(axis=0)
-                if not shells.any():
-                    continue
-                ao_neighbour = neighbour.eval_gto('GTOval_sph', u, non0tab=screen,
-                                                 ao_loc=ao_locations[neighbour])
-                # Leave exactly screened shells out of the orbital contraction when most are zero.
-                if 2 * shells.sum() < len(shells):
-                    active_aos = shells[ao_shells[neighbour]]
-                    occupied = lib.dot(ao_neighbour[:, active_aos], C_o_neighbour[active_aos])
-                else:
-                    occupied = lib.dot(ao_neighbour, C_o_neighbour)
-                n_env += 2 * np.einsum('pi,pi->p', occupied.conj(), occupied).real
-
-            v_otimes = tfd_potential(n_alpha, n_env, -DIRAC_EXCHANGE)
-            # Add Φᵀ diag(w v_otimes) Φ, with Φ[p, μ] = φ_μ(r_p) for this batch.
-            lib.ddot(ao.T, (w * v_otimes)[:, None] * ao, c=V_otimes, beta=1.0)
+    with lib.with_omp_threads(1), ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for positions, weights in grids:
+            if weights is None:
+                weights = np.tile(nuclear_weights, len(positions))
+                positions = (positions[:, None, :] + nuclear_positions[None, :, :]).reshape(-1, 3)
+            # Drained here, because the batches read the positions and weights rebound above.
+            list(pool.map(accumulate, lib.prange(0, len(weights), 4096)))
+    for buffer in buffers.values():
+        V_otimes += buffer
     return V_otimes
 
 

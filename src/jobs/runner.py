@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -15,6 +16,28 @@ from .config import ROOT, load_job, read_systems
 from .memory import run_julia
 from ..results import text_attribute
 from .output import print_heading, print_stage_timings
+
+
+def omp_threads(threads):
+    """
+    Resolve execution.threads into a number of OpenMP threads for PySCF.
+
+    # Arguments:
+    - threads: The configured thread count, or 'auto'.
+
+    # Returns:
+    - int: The thread count to use.
+    """
+    if threads != 'auto':
+        return threads
+    # 'auto' takes SLURM_CPUS_PER_TASK, matching JULIA_NUM_THREADS in the submit scripts, and falls
+    # back to the cores this process is allowed on so it also works off the cluster.
+    allocated = os.environ.get('SLURM_CPUS_PER_TASK')
+    if allocated:
+        return int(allocated)
+    if hasattr(os, 'sched_getaffinity'):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 def content_hash(path):
@@ -257,9 +280,8 @@ def compute_tddft(job, system, directory):
     - directory::Path: The numbered output directory.
     """
     from .tddft import run_td_dft_analysis, run_td_dft_analysis_from_coordinates
-    if job['execution']['threads'] != 'auto':
-        from pyscf import lib
-        lib.num_threads(job['execution']['threads'])
+    from pyscf import lib
+    lib.num_threads(omp_threads(job['execution']['threads']))
 
     # The settings both paths share.
     settings = job['tddft']
@@ -356,7 +378,7 @@ def run_job(job):
                     threads = job['execution']['threads']
                     print('  Computing the Thomas–Fermi–Dirac correction...', flush=True)
                     tfd_started = perf_counter()
-                    with lib.with_omp_threads(None if threads == 'auto' else threads):
+                    with lib.with_omp_threads(omp_threads(threads)):
                         D_otimes = crystal_D_otimes(directory, transitions, crystal['tfd_cutoff'],
                                                     crystal['tfd_grid_level'],
                                                     cutoff_tol_eV=crystal['tfd_cutoff_tol_eV'], report=True)
