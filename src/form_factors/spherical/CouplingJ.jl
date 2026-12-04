@@ -19,6 +19,7 @@ using ..ReadBasisSet: build_transition_pairs
 using ..ProjectFSquared: quadrature_weights
 using ..WignerRotations: WignerDBuffers, wigner_d_blocks!
 using ...FastPowers: fast_i_pow
+using ...MemoryBudget: check_memory, memory_blocks
 
 export NeighbourCells, enumerate_neighbour_cells, compute_couplings, compute_crystal_corrections,
        subtract_self_term!,
@@ -515,6 +516,11 @@ function _compute_crystal_corrections(
     # Store the rotated f_sq_lm (R tensor) coefficients for all molecules in the unit cell.
     # The first are the unconjugated, second are conjugated. We store them with different indices to speed up
     # matmuls later, by saving on transposing and conjugating. The second copy also carries J's radial weights.
+    complex_bytes = sizeof(Complex{T})
+    coefficients_bytes = complex_bytes * Int128(n_q) * n_keys *
+                         (2 * n_lambda_i + (have_Delta_and_Xi ? n_images : 0))
+    memory_settings = "Reduce spherical.n_q or l_max, select fewer transitions, or use float32."
+    check_memory("the short-range coupling coefficients", coefficients_bytes, memory_settings)
     first_coefficients = [Array{Complex{T}, 3}(undef, length(lambda_i_of_image[i]), n_q, n_keys)
                           for i in 1:n_images]
     second_coefficients = [Array{Complex{T}, 3}(undef, n_q, n_keys, length(lambda_i_of_image[i]))
@@ -587,8 +593,19 @@ function _compute_crystal_corrections(
         slot_of_cell[cell_idx] = slot
     end
 
+    # The pair-frame table and three transition buffers are private to each task.
+    coupling_bytes = complex_bytes * length(kept_cells) * Int128(n_lambda_i)^2
+    densities_per_chunk = have_Delta_and_Xi ? n_images + 2 : 0
+    chunk_bytes = complex_bytes * Int128(n_q) *
+                  (n_triples + n_keys * (3 * n_transitions + densities_per_chunk))
+    chunk_bytes += sizeof(T) * Int128(n_q) * (L_max + 1) + complex_bytes * Int128(n_transitions)^2
+    requested_chunks = min(nthreads(), max(length(jobs), 1))
+    n_chunks = memory_blocks("the short-range J and D buffers", coupling_bytes, chunk_bytes,
+                             requested_chunks, memory_settings)
+    if n_chunks < requested_chunks
+        println("  Memory limit: using $(n_chunks) of $(requested_chunks) short-range coupling tasks.")
+    end
     couplings = zeros(Complex{T}, length(kept_cells), n_lambda_i, n_lambda_i)
-    n_chunks = min(nthreads(), max(length(jobs), 1))
     potential_chunks = have_Delta_and_Xi ?
         [zeros(Complex{T}, n_q, n_keys, n_images) for _ in 1:n_chunks] : nothing
 

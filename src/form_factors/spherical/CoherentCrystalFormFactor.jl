@@ -19,6 +19,7 @@ using ..CrystalSymmetry: Stars, SymmetryOperation
 using ..SiteSymmetry: SiteSymmetryTransfer, build_site_symmetry
 using ..StructureFactor: EnergyGrid, accumulate_delta!
 using ...ThreadChunks: chunk_count, chunk_range
+using ...MemoryBudget: memory_blocks
 
 const VSDM = VectorSpaceDarkMatter
 
@@ -662,6 +663,19 @@ function compute_incoherent_unit_cell_f_sq_lm(
     size(rotated_R, 3) == n_keys ||
         error("The rotated coefficients have $(size(rotated_R, 3)) keys, which does not match l_max = $(l_max).")
 
+    # Budget the projection matrices and outputs separately from one block of angular values.
+    n_points = Int128(n_theta) * n_phi
+    n_projected = (l_max + 1) * (l_max + 2)
+    fixed_bytes = sizeof(T) * ((2 * n_keys + n_projected) * n_points +
+                              Int128(n_transitions) * n_q * n_keys) # Fixed memory for the projection matrices and the output f_sq_lm.
+    need_grid && (fixed_bytes += sizeof(T) * Int128(n_transitions) * n_q * n_points)
+    bytes_per_q = sizeof(T) * n_transitions * (2 * n_points + n_projected)
+    requested = min(q_block, n_q)
+    q_block = memory_blocks("the incoherent angular projection", fixed_bytes, bytes_per_q,
+                            requested, "Reduce spherical.n_q, n_theta, n_phi or l_max, or use float32.")
+    if q_block < requested
+        println("  Memory limit: projecting $(q_block) q points per incoherent block.")
+    end
     A = build_projection_matrix(theta_grid, phi_grid, l_max)
     U_blocks = build_U_blocks(l_max, T)
 
@@ -789,6 +803,31 @@ function compute_coherent_unit_cell_f_sq_lm(
     n_phi = length(phi_grid)
     n_keys = (l_max + 1)^2
 
+    # Get the length of the energy axis for the structure factor (ℓ,m) coefficients.
+    n_energy = energy_grid === nothing ? 0 : length(energy_grid.E)
+
+    # Count the harmonic outputs, including a possible copy when trimming the energy axis.
+    # Each q block also needs angular values, their projection buffers and the Bloch eigenvectors.
+    n_points = Int128(n_theta) * n_phi
+    n_projected = (l_max + 1) * (l_max + 2)
+    fixed_bytes = sizeof(T) * ((2 * n_keys + n_projected) * n_points +
+                              (Int128(n_states) + 2 * n_energy) * n_q * n_keys)
+    need_grid && (fixed_bytes += sizeof(Complex{T}) * Int128(n_states) * n_q * n_points)
+    n_tasks = min(length(stars.irreducible_directions), nthreads())
+    eigensystem_bytes = sizeof(Complex{T}) * Int128(n_states)^2 * n_tasks
+    fixed_bytes += 4 * eigensystem_bytes
+    bytes_per_q = sizeof(T) * (n_points * (n_states + n_energy) +
+                             (n_points + n_projected) * max(n_states, n_energy))
+    need_grid && (bytes_per_q += sizeof(Complex{T}) * n_states * n_points)
+    bytes_per_q += eigensystem_bytes
+    requested = min(q_block, n_q)
+    q_block = memory_blocks("the coherent angular and energy projection", fixed_bytes, bytes_per_q,
+                            requested, "Increase crystal.energy_step, reduce the spherical grid, " *
+                            "select fewer transitions, or use float32.")
+    if q_block < requested
+        println("  Memory limit: projecting $(q_block) q points per coherent block.")
+    end
+
     # The projection matrices and the complex-to-real transformation are shared across all blocks.
     A = build_projection_matrix(theta_grid, phi_grid, l_max)
     U_blocks = build_U_blocks(l_max, T)
@@ -796,8 +835,7 @@ function compute_coherent_unit_cell_f_sq_lm(
     f_sq_lm = Array{T, 3}(undef, n_states, n_q, n_keys)
     f_uc = need_grid ? Array{Complex{T}, 4}(undef, n_states, n_q, n_theta, n_phi) : nothing
 
-    # Get the length of the energy axis, and allocate the array for the structure factor (ℓ,m) coefficients.
-    n_energy = energy_grid === nothing ? 0 : length(energy_grid.E)
+    # Allocate the array for the structure factor (ℓ,m) coefficients.
     intensity_lm_E = energy_grid === nothing ? nothing : zeros(T, n_energy, n_q, n_keys)
 
     # We don't compute the whole structure factor in one go, as it would be too big in memory.

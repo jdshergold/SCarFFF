@@ -6,8 +6,32 @@
 using HDF5
 include("../src/jobs/Results.jl")
 using .MolecularResults
+using .MolecularResults: write_complete_result
 
 path = ARGS[1]
+
+# Let a second crystal finish while the first still has its file open.
+mktempdir() do directory
+    crystal_path = joinpath(directory, "structure_function.h5")
+    write_complete_result(crystal_path, "first") do io
+        io["D_otimes"] = 1.0
+        @assert !isfile(crystal_path)
+        write_complete_result(crystal_path, "second") do io
+            io["D_otimes"] = 2.0
+        end
+        h5open(crystal_path, "r") do io
+            @assert read(io["D_otimes"]) == 2.0
+            @assert read(attributes(io)["stage_signature"]) == "second"
+            @assert read(attributes(io)["completed"])
+        end
+    end
+    h5open(crystal_path, "r") do io
+        @assert read(io["D_otimes"]) == 1.0
+        @assert read(attributes(io)["stage_signature"]) == "first"
+        @assert read(attributes(io)["completed"])
+    end
+    @assert readdir(directory) == ["structure_function.h5"]
+end
 
 # The spherical grid every transition shares. The three axes are deliberately different lengths, so
 # a permuted axis cannot hide behind a square array.

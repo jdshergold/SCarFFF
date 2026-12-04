@@ -4,7 +4,6 @@ import csv
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 from time import perf_counter
 
@@ -13,6 +12,7 @@ import numpy as np
 import yaml
 
 from .config import ROOT, load_job, read_systems
+from .memory import run_julia
 from ..results import text_attribute
 from .output import print_heading, print_stage_timings
 
@@ -99,6 +99,8 @@ def calculation_signature(job, system, stage, directory):
         for section in ['spherical', 'fourier', 'cartesian', 'crystal']:
             if section in job:
                 parameters[section] = job[section]
+        if 'crystal' in parameters:
+            parameters['crystal_metadata_contents'] = content_hash(directory / 'crystal_metadata.json')
         parameters['tddft_contents'] = content_hash(tddft_path(directory))
     return hashlib.sha256(json.dumps(parameters, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -169,7 +171,10 @@ def validate_form_factors(job, path, signature):
     with h5py.File(path) as results:
         # The settings must match, and the file must have been finished rather than truncated.
         if text_attribute(results, 'stage_signature') != signature or not results.attrs.get('completed', False):
-            raise ValueError(f'{path}: form factors do not match; set form_factors to run.')
+            message = f'{path}: no completed form factors match the requested settings.'
+            if job.get('stages', {}).get('form_factors') == 'reuse':
+                message += ' Set form_factors to run.'
+            raise ValueError(message)
 
         if job['mode'] == 'crystal':
             # The incoherent reference is only written for a coherent crystal, because an unmixed
@@ -179,6 +184,8 @@ def validate_form_factors(job, path, signature):
                 required += ['S_lm', 'grid/E']
             if job['crystal']['incoherent_reference'] and job['crystal']['order'] == 'coherent':
                 required.append('S_lm_integrated_incoherent')
+            if job['crystal']['tfd']:
+                required.append('crystal/D_otimes')
             if any(name not in results for name in required):
                 raise ValueError(f'{path}: requested crystal quantities are missing.')
             if not job['spherical']['save']:
@@ -290,6 +297,8 @@ def run_job(job):
     """
     started = perf_counter()
     run_times = []
+    tfd_time = 0.0
+    crystal = job.get('crystal', {})
     # Save the resolved job and a summary table beside the results, so a run can be identified later.
     systems = read_systems(job)
     output = Path(job['output'])
@@ -335,7 +344,28 @@ def run_job(job):
                 validate_form_factors(job, form_factor_path(job, directory), signature)
                 print('  Form factors: reused saved results', flush=True)
             else:
-                work.append({**system, 'form_factor_signature': signature})
+                calculation = {**system, 'form_factor_signature': signature}
+                # Compute the Thomas–Fermi–Dirac correction if requested, which is a separate step from the form factors.
+                if job['mode'] == 'crystal' and crystal['tfd']:
+                    from pyscf import lib
+                    from .tfd import crystal_D_otimes
+
+                    transitions = job['transitions']
+                    if transitions == 'all':
+                        transitions = list(range(1, job['nstates'] + 1))
+                    threads = job['execution']['threads']
+                    print('  Computing the Thomas–Fermi–Dirac correction...', flush=True)
+                    tfd_started = perf_counter()
+                    with lib.with_omp_threads(None if threads == 'auto' else threads):
+                        D_otimes = crystal_D_otimes(directory, transitions, crystal['tfd_cutoff'],
+                                                    crystal['tfd_grid_level'],
+                                                    cutoff_tol_eV=crystal['tfd_cutoff_tol_eV'], report=True)
+                    elapsed = perf_counter() - tfd_started
+                    tfd_time += elapsed
+                    print(f'  D_otimes: {elapsed:.1f} s', flush=True)
+                    # Julia reshapes the blocks in column-major order.
+                    calculation['D_otimes'] = D_otimes.ravel(order='F').tolist()
+                work.append(calculation)
         except Exception as error:
             # Carry on to the next system, leaving a marker if its TD-DFT is the part that broke.
             failures.append(f'{system["number"]}: {error}')
@@ -344,13 +374,15 @@ def run_job(job):
                 (directory / '.tddft_failed').write_text(str(error) + '\n')
 
     # Hand the whole work list to Julia in one go, as JSON on its standard input.
-    run_times.append(('Preparation and TD-DFT', perf_counter() - started))
+    run_times.append(('Preparation and TD-DFT', perf_counter() - started - tfd_time))
+    if tfd_time:
+        run_times.append(('Thomas–Fermi–Dirac correction', tfd_time))
     if work:
         settings = {**job, 'systems': work}
         command = ['julia', f'--project={ROOT}', '-t', str(job['execution']['threads']),
                    str(ROOT / 'src/jobs/compute.jl')]
         form_factors_started = perf_counter()
-        result = subprocess.run(command, input=json.dumps(settings, allow_nan=False), text=True)
+        returncode, memory_error = run_julia(command, json.dumps(settings, allow_nan=False))
         run_times.append(('Form factors (including Julia startup)', perf_counter() - form_factors_started))
 
         # Check what Julia wrote, so a silent or partial failure still gets reported.
@@ -360,8 +392,10 @@ def run_job(job):
                 validate_form_factors(job, form_factor_path(job, directory), system['form_factor_signature'])
             except (OSError, KeyError, ValueError) as error:
                 failures.append(f'{system["number"]}: {error}')
-        if result.returncode and not failures:
-            failures.append(f'The Julia calculation exited with status {result.returncode}.')
+        if memory_error:
+            failures.append(memory_error)
+        elif returncode and not failures:
+            failures.append(f'The Julia calculation exited with status {returncode}.')
     if failures:
         raise ValueError('Job incomplete:\n' + '\n'.join(failures))
     print_stage_timings('Run timings', run_times, perf_counter() - started)

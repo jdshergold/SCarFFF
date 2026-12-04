@@ -1,5 +1,6 @@
 using Test
 using SCarFFF
+using SCarFFF.MemoryBudget: memory_blocks
 using LinearAlgebra
 using Quaternionic
 using SphericalHarmonics
@@ -13,6 +14,15 @@ const CJ = SF.CouplingJ
 const BH = SF.BlochHamiltonian
 const DM = SF.ReadBasisSet.DensityMatrices
 const RB = SF.ReadBasisSet
+
+@testset "Memory limits for work buffers" begin
+    @test memory_blocks("test grids", 100, 20, 8, ""; available = () -> 260) == 8
+    @test memory_blocks("test grids", 100, 20, 8, ""; available = () -> 165) == 3
+    @test_throws ErrorException memory_blocks("test grids", 100, 20, 8, "";
+                                               available = () -> 119)
+    @test_throws ErrorException memory_blocks("test output", 100, 0, 1, "";
+                                               available = () -> 99)
+end
 
 function harmonic_values(direction::SVector{3, T}, l_max::Int) where {T<:AbstractFloat}
     """

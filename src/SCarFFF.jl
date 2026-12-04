@@ -12,6 +12,7 @@ include("utils/FastPowers.jl")
 include("utils/ThreadChunks.jl")
 include("utils/SparseTensors.jl")
 include("utils/StageTimings.jl")
+include("utils/MemoryBudget.jl")
 
 # Next import the three methods. SCarFFF = Spherical, Cartesian, and Fourier Form Factors.
 include("form_factors/spherical/SphericalFormFactor.jl")

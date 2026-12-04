@@ -1,9 +1,12 @@
 """Numerical configuration and HDF5 checks, without importing the plot renderer."""
 
 import copy
+import hashlib
+import json
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +16,7 @@ import numpy as np
 import yaml
 
 from src.jobs.config import ROOT, load_job, read_systems
-from src.jobs.runner import calculation_signature, run_job, validate_tddft, validate_form_factors
+from src.jobs.runner import calculation_signature, content_hash, run_job, validate_tddft, validate_form_factors
 from src.plotting.config import figures_for_data, figures_for_mode, load_plot_config
 from src.plotting.data import CrystalData, MolecularData, group_transitions
 
@@ -116,7 +119,7 @@ class JobConfiguration(unittest.TestCase):
     def test_reuse_does_not_start_a_calculation(self):
         # Asking to reuse a result that is not there must fail rather than quietly computing it.
         job = self.load()
-        with patch('src.jobs.runner.compute_tddft') as tddft, patch('src.jobs.runner.subprocess.run') as worker:
+        with patch('src.jobs.runner.compute_tddft') as tddft, patch('src.jobs.runner.run_julia') as worker:
             with self.assertRaisesRegex(ValueError, 'Job incomplete'):
                 run_job(job)
             tddft.assert_not_called()
@@ -125,10 +128,20 @@ class JobConfiguration(unittest.TestCase):
     def test_skip_does_not_start_a_calculation(self):
         # Skipping everything should succeed and still run nothing.
         self.job['stages'] = {'tddft': 'skip', 'form_factors': 'skip'}
-        with patch('src.jobs.runner.compute_tddft') as tddft, patch('src.jobs.runner.subprocess.run') as worker:
+        with patch('src.jobs.runner.compute_tddft') as tddft, patch('src.jobs.runner.run_julia') as worker:
             run_job(self.load())
             tddft.assert_not_called()
             worker.assert_not_called()
+
+    def test_form_factor_worker_stops_on_low_memory(self):
+        from src.jobs.memory import run_julia
+
+        command = [sys.executable, '-c', 'import time; time.sleep(5)']
+        with patch('src.jobs.memory.memory_limits', return_value=[]), \
+                patch('src.jobs.memory.available_memory', return_value=(64 * 2**20, 8 * 2**30)):
+            status, error = run_julia(command, '{}')
+        self.assertNotEqual(status, 0)
+        self.assertIn('64 MiB of RAM available', error)
 
     def test_tddft_counts_precision_and_reuse_signature(self):
         # Two saved states, computed with five, which is the three-state buffer that stops a
@@ -187,6 +200,110 @@ class JobConfiguration(unittest.TestCase):
         self.assertEqual(first, calculation_signature(job, system, 'tddft', self.directory))
         job['tddft']['xc'] = 'pbe'
         self.assertNotEqual(first, calculation_signature(job, system, 'tddft', self.directory))
+
+    def test_tfd_defaults_to_coupled_coherent_crystals(self):
+        (self.directory / 'sample.cif').touch()
+        self.job.update(mode='crystal', input={'cif': 'sample.cif'})
+        self.assertTrue(self.load()['crystal']['tfd'])
+        for settings in ({'order': 'incoherent'}, {'couplings': False}, {'tfd': False}):
+            with self.subTest(settings=settings):
+                self.assertFalse(self.load({**self.job, 'crystal': settings})['crystal']['tfd'])
+        for settings in ({'order': 'incoherent'}, {'couplings': False}, {'tfd_cutoff': 0},
+                         {'tfd_cutoff_tol_eV': 0}, {'tfd': 'false'}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.load({**self.job, 'crystal': {'tfd': True, **settings}})
+
+    def test_crystal_result_signatures_include_tfd_and_geometry(self):
+        (self.directory / 'sample.cif').touch()
+        td_path = self.directory / 'td_dft.h5'
+        td_path.touch()
+        metadata_path = self.directory / 'crystal_metadata.json'
+        metadata_path.write_text('{}')
+        self.job.update(mode='crystal', input={'cif': 'sample.cif'})
+        bare = self.load({**self.job, 'crystal': {'tfd': False}})
+        system = read_systems(bare)[0]
+        signature = calculation_signature(bare, system, 'form_factors', self.directory)
+
+        # A pre-TFD result used the crystal settings without a correction or a geometry hash.
+        previous = {key: copy.deepcopy(bare[key])
+                    for key in ('mode', 'transitions', 'verification', 'spherical', 'crystal')}
+        for key in ('tfd', 'tfd_cutoff', 'tfd_cutoff_tol_eV', 'tfd_grid_level'):
+            del previous['crystal'][key]
+        previous['precision'] = bare['execution']['precision']
+        previous['tddft_contents'] = content_hash(td_path)
+        previous_signature = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
+        self.assertNotEqual(signature, previous_signature)
+
+        corrected = self.load()
+        self.assertIsNone(corrected['crystal']['tfd_cutoff'])
+        corrected_signature = calculation_signature(corrected, system, 'form_factors', self.directory)
+        self.assertNotEqual(corrected_signature, signature)
+        corrected['crystal']['tfd_cutoff_tol_eV'] *= 2
+        self.assertNotEqual(calculation_signature(corrected, system, 'form_factors', self.directory),
+                            corrected_signature)
+        corrected['crystal']['tfd_cutoff_tol_eV'] /= 2
+        fixed = copy.deepcopy(corrected)
+        fixed['crystal']['tfd_cutoff'] = 12.2
+        fixed_signature = calculation_signature(fixed, system, 'form_factors', self.directory)
+        self.assertNotEqual(fixed_signature, corrected_signature)
+        fixed['crystal']['tfd_cutoff_tol_eV'] *= 2
+        self.assertNotEqual(calculation_signature(fixed, system, 'form_factors', self.directory), fixed_signature)
+        metadata_path.write_text('{"dominant_group": "A"}')
+        self.assertNotEqual(calculation_signature(corrected, system, 'form_factors', self.directory),
+                            corrected_signature)
+        self.assertNotEqual(calculation_signature(bare, system, 'form_factors', self.directory), signature)
+
+    def test_tfd_mo_contraction_matches_ao_difference_densities(self):
+        from pyscf.data.nist import HARTREE2EV
+        from src.jobs.tfd import contract_D_otimes
+
+        rng = np.random.default_rng(31)
+        orbitals, _ = np.linalg.qr(rng.normal(size=(7, 7)))
+        C_o, C_v = orbitals[:, :2], orbitals[:, 2:]
+        X = rng.normal(size=(3, 2, 5))
+        Y = rng.normal(size=(3, 2, 5))
+        potential = rng.normal(size=(7, 7))
+        V_otimes = (potential + potential.T) * 0.5
+
+        reference = np.empty((3, 3))
+        for s in range(3):
+            for t in range(3):
+                A_ts = X[s] @ X[t].T + Y[t] @ Y[s].T
+                B_ts = X[t].T @ X[s] + Y[s].T @ Y[t]
+                Delta_T = C_v @ B_ts @ C_v.T - C_o @ A_ts @ C_o.T
+                reference[s, t] = 2 * HARTREE2EV * np.trace(V_otimes @ Delta_T)
+        np.testing.assert_allclose(contract_D_otimes(V_otimes, C_o, C_v, X, Y), reference, atol=1e-10)
+
+    def test_tfd_cutoff_keeps_equivalent_neighbours_together(self):
+        from src.jobs.tfd import select_neighbours
+
+        # The two nearest neighbours share a shell. A farther molecule overlaps the response.
+        distances = np.array([5, 8, 5.000001, 12], dtype=float)
+        scores = np.array([0.001, 0.020, 0.004, 0.002])
+        kept, omitted = select_neighbours(distances, scores, 0.006, 1e-5)
+        np.testing.assert_array_equal(kept, [0, 1, 2])
+        self.assertAlmostEqual(omitted, 0.002)
+        kept, omitted = select_neighbours(distances, scores, 0.008, 1e-5)
+        np.testing.assert_array_equal(kept, [1])
+        self.assertAlmostEqual(omitted, 0.007)
+
+    def test_tfd_cutoff_uses_the_electron_and_hole_densities(self):
+        from src.jobs.tfd import response_coefficients
+
+        rng = np.random.default_rng(31)
+        orbitals, _ = np.linalg.qr(rng.normal(size=(5, 5)) + 1j * rng.normal(size=(5, 5)))
+        C_o, C_v = orbitals[:, :2], orbitals[:, 2:]
+        X = rng.normal(size=(3, 2, 3)) + 1j * rng.normal(size=(3, 2, 3))
+        Y = rng.normal(size=(3, 2, 3)) + 1j * rng.normal(size=(3, 2, 3))
+        ao = rng.normal(size=(7, 5))
+        occupied = ao @ C_o
+        virtual = ao @ C_v
+        reference = np.zeros(len(ao))
+        for x, y in zip(X, Y):
+            reference += np.sum(np.abs(occupied @ x.conj())**2 + np.abs(occupied @ y)**2, axis=1)
+            reference += np.sum(np.abs(virtual @ x.T)**2 + np.abs(virtual @ y.conj().T)**2, axis=1)
+        response = ao @ response_coefficients(C_o, C_v, X, Y)
+        np.testing.assert_allclose(np.sum(response**2, axis=1), 2 * reference, atol=1e-10)
 
     def test_plot_config_defaults_and_rejections(self):
         # A figure given on its own should come back with the defaults filled in.

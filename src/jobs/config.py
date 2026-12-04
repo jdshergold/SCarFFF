@@ -24,7 +24,8 @@ DEFAULTS = {
                 'q_bc': 1.0e-4, 'energy_step': 0.01,
                 'band_range_star_stride': 8, 'band_range_q_stride': 4,
                 'structure_function': True, 'couplings': True,
-                'incoherent_reference': True},
+                'incoherent_reference': True, 'tfd': True,
+                'tfd_cutoff': None, 'tfd_cutoff_tol_eV': 0.005, 'tfd_grid_level': 3},
     'verification': {'oscillator_strength': False, 'q_max_fit': 0.05},
 }
 
@@ -134,6 +135,10 @@ def load_job(path):
         # A crystal saves no monomer form factors unless they are asked for by name.
         if section == 'spherical' and mode == 'crystal' and 'save' not in supplied:
             job[section]['save'] = []
+        # Apply the frozen-density correction by default to the coupled crystal Hamiltonian.
+        if section == 'crystal' and 'tfd' not in supplied:
+            settings = job[section]
+            settings['tfd'] = settings['order'] == 'coherent' and settings['couplings']
         for name, default in DEFAULTS[section].items():
             if isinstance(default, bool) and not isinstance(job[section][name], bool):
                 raise ValueError(f'{section}.{name} must be true or false.')
@@ -209,6 +214,12 @@ def load_job(path):
         settings = job['crystal']
         if settings['order'] not in ('coherent', 'incoherent') or settings['coupling_method'] not in ('ewald', 'direct'):
             raise ValueError('Choose coherent/incoherent order and ewald/direct couplings.')
+        if settings['tfd'] and (settings['order'] != 'coherent' or not settings['couplings']):
+            raise ValueError('crystal.tfd requires a coherent crystal with couplings enabled.')
+        if settings['tfd_cutoff'] is not None:
+            settings['tfd_cutoff'] = number(settings['tfd_cutoff'], 'crystal.tfd_cutoff', strict=True)
+        settings['tfd_cutoff_tol_eV'] = number(settings['tfd_cutoff_tol_eV'], 'crystal.tfd_cutoff_tol_eV', strict=True)
+        settings['tfd_grid_level'] = number(settings['tfd_grid_level'], 'crystal.tfd_grid_level', integer=True)
         # Inf is the conducting boundary condition, and is carried as a string through the JSON.
         epsilon_b = float(settings['epsilon_b'])
         if not epsilon_b >= 1:

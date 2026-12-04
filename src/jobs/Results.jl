@@ -34,6 +34,27 @@ function write_quantity(group, name, value, units=nothing)
     end
 end
 
+function write_complete_result(write_data, path, signature)
+    """
+    Save a complete HDF5 result before replacing the previous result.
+
+    # Arguments:
+    - write_data::Function: Write the datasets to the open HDF5 file.
+    - path::String: The result filename.
+    - signature::String: The calculation signature.
+    """
+    # Each run writes its own file. Keeping it beside the final file allows an atomic rename.
+    mktempdir(dirname(path)) do directory
+        temporary_path = joinpath(directory, basename(path))
+        h5open(temporary_path, "w") do io
+            write_data(io)
+            attributes(io)["stage_signature"] = signature
+            attributes(io)["completed"] = true
+        end
+        Base.Filesystem.rename(temporary_path, path)
+    end
+end
+
 function write_results(path, mode, signature, grid, indices, energies;
                        f_s=nothing, f_sq_lm=nothing, R_tensor=nothing,
                        transition_density=nothing, V_tensors=nothing,

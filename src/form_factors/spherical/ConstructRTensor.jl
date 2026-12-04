@@ -14,6 +14,7 @@ using ...SparseTensors
 using ...FastPowers: fast_i_pow, fast_neg1_pow
 using ...SparseTensors: SparseWTensor, SparseGauntArray, lm_key
 using ...ThreadChunks: chunk_count
+using ...MemoryBudget: check_memory
 
 export construct_R_tensor
 
@@ -249,6 +250,9 @@ function build_pair_density_weights(
     end
 
     # Precompute the density weights once.
+    weight_bytes = sizeof(T) * Int128(length(density_matrices)) * length(full_bins)
+    check_memory("the AO pair density weights", weight_bytes,
+                 "Select fewer transitions, use a smaller basis, or use float32.")
     pair_density_weights = Matrix{T}(undef, length(density_matrices), length(full_bins))
     @inbounds for pair_idx in eachindex(full_bins)
         i = pair_i[pair_idx]
@@ -359,12 +363,22 @@ function construct_R_tensor(
     # Keep the real and imaginary blocks of S within a fixed memory budget.
     bytes_per_pair = 2 * n_outputs * sizeof(T)
     pair_block = min(n_pairs, max(1, PAIR_RESPONSE_BYTES ÷ bytes_per_pair))
+    max_tasks = chunk_count(pair_block, nthreads())
+    n_radial = (n_max + 1) * (L_max + 1)
+    n_groups = n_keys_pos * n_radial
+    # The two m ≥ 0 accumulators coexist with the full complex tensor at the end.
+    output_bytes = 2 * sizeof(T) * Int128(n_densities) * n_q *
+                   (n_keys_pos + (l_max + 1)^2)
+    radial_bytes = sizeof(T) * Int128(n_q) * (n_radial + L_max + 2)
+    group_bytes = (sizeof(Complex{T}) + sizeof(Int) + sizeof(Bool)) * Int128(n_groups)
+    check_memory("the spherical R tensors", output_bytes + Int128(pair_block) * bytes_per_pair +
+                 max_tasks * (radial_bytes + group_bytes),
+                 "Reduce spherical.n_q or l_max, select fewer transitions, or use float32.")
     response_real = Matrix{T}(undef, n_outputs, pair_block)
     response_imag = Matrix{T}(undef, n_outputs, pair_block)
 
     # Preallocate one set of buffers per task rather than per thread, so every buffer has exactly
     # one writer even if a task moves between Julia threads. The buffers are reused for every block.
-    max_tasks = chunk_count(pair_block, nthreads())
     gaussian_pool = [Vector{T}(undef, n_q) for _ in 1:max_tasks]
     jL_pool = [Matrix{T}(undef, L_max + 1, n_q) for _ in 1:max_tasks]
     # This buffer is reused by Miller's algorithm rather than allocated for every pair and q value.
@@ -376,7 +390,6 @@ function construct_R_tensor(
     # and a half times as many terms as there are distinct ones, so their angular factors are summed
     # here first and the q loop is run once for each. The mark says which entries a pair has
     # written, so the next pair can start from zero without clearing the whole table.
-    n_groups = n_keys_pos * (n_max + 1) * (L_max + 1)
     group_sum_pool = [Vector{Complex{T}}(undef, n_groups) for _ in 1:max_tasks]
     group_mark_pool = [zeros(Bool, n_groups) for _ in 1:max_tasks]
     group_list_pool = [Vector{Int}(undef, n_groups) for _ in 1:max_tasks]
@@ -385,7 +398,6 @@ function construct_R_tensor(
     # first time a pair asks for that column. Reading it costs one contiguous pass over q, where
     # computing it in place needs three, two of them strided across the q grid. Its own mark and
     # list work the same way as the groups above.
-    n_radial = (n_max + 1) * (L_max + 1)
     radial_pool = [Array{T, 3}(undef, n_q, n_max + 1, L_max + 1) for _ in 1:max_tasks]
     radial_mark_pool = [zeros(Bool, n_radial) for _ in 1:max_tasks]
     radial_list_pool = [Vector{Int}(undef, n_radial) for _ in 1:max_tasks]

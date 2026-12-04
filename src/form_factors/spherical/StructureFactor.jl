@@ -12,6 +12,7 @@ using ..BlochHamiltonian: CrystalExcitationBasis, BlochEigensystem, CrystalCoupl
                           solve_bloch_energies!
 using ..CrystalSymmetry: Stars
 using ...ThreadChunks: chunk_count, chunk_range
+using ...MemoryBudget: check_memory
 
 export EnergyGrid, build_energy_grid, accumulate_delta!, incoherent_intensity_lm_E,
        integrate_energy, trim_energy_axis, describe_energy_grid, kernel_shape
@@ -305,6 +306,9 @@ function incoherent_intensity_lm_E(
     length(Delta_E) == n_transitions ||
         error("Got $(length(Delta_E)) energies for $(n_transitions) transitions.")
 
+    check_memory("the incoherent structure function",
+                 sizeof(T) * Int128(n_energy) * (Int128(n_q) * n_keys + 1),
+                 "Increase crystal.energy_step, reduce spherical.n_q or l_max, or use float32.")
     intensity_lm_E = zeros(T, n_energy, n_q, n_keys)
     kernel = Vector{T}(undef, n_energy)
 

@@ -30,6 +30,8 @@ using SCarFFF.SphericalFormFactor.PrecomputeGaunt: precompute_gaunt_coefficients
 using SCarFFF.SphericalFormFactor.CrystalLattice: KEV_TO_INV_ANGSTROM
 using SCarFFF.SphericalFormFactor.BlochHamiltonian: BlochEigensystem, solve_bloch_energies!
 using SCarFFF.StageTimings: print_stage_timings, print_heading, summarise_timings
+using SCarFFF.MemoryBudget: check_memory
+using .MolecularResults: write_complete_result
 using Printf
 
 
@@ -301,6 +303,7 @@ function run_crystals(job)
     band_range_star_stride = crystal["band_range_star_stride"]
     band_range_q_stride = crystal["band_range_q_stride"]
     no_couplings = !crystal["couplings"]
+    use_D_otimes = crystal["tfd"]
     selected_transitions = job["transitions"] == "all" ? collect(1:job["nstates"]) : Int.(job["transitions"])
     force_recomp = settings["force_recomputation"]
     T = job["execution"]["precision"] == "float32" ? Float32 : Float64
@@ -321,8 +324,8 @@ function run_crystals(job)
     for (entry_index, entry) in enumerate(entries)
         mol_num = entry.number
         mol_output_dir = joinpath(run_directory, string(mol_num))
-        form_factor_signature =
-            job["systems"][findfirst(s -> s["number"] == mol_num, job["systems"])]["form_factor_signature"]
+        system = job["systems"][entry_index]
+        form_factor_signature = system["form_factor_signature"]
 
         print_heading("FORM FACTORS", entry.display_name, entry_index, length(entries))
 
@@ -362,6 +365,10 @@ function run_crystals(job)
         # Both crystal orders rotate each conformer's R tensor into every image's orientation,
         # so it is kept whether or not it was asked for as an output.
         need_R = true
+        grid_settings = "Reduce spherical.n_q, n_theta, n_phi or l_max, or use float32."
+        n_keys = (Int128(l_max) + 1)^2
+        check_memory("the crystal angular grid", 4 * sizeof(T) * n_keys * N_theta * N_phi,
+                     grid_settings)
 
         # Widen the grid by a few points if necessary to maximise the symmetry reduction. Only
         # the coherent order diagonalises, so only it benefits.
@@ -384,6 +391,8 @@ function run_crystals(job)
             end
         end
 
+        check_memory("the crystal momentum grids", sizeof(T) * (Int128(N_q) + N_theta + N_phi),
+                     grid_settings)
         # Define the momentum grid.
         q_grid = collect(range(typed_zero, T(q_max), length=N_q))
         theta_grid = collect(range(typed_zero, T(π), length=N_theta))
@@ -403,6 +412,28 @@ function run_crystals(job)
                 error("No TD-DFT results found at $(td_h5).")
             end
             transition_indices = selected_transitions
+            n_transitions = Int128(length(transition_indices))
+            groups = crystal_metadata["disorder_groups"]
+            dominant = string(crystal_metadata["dominant_group"])
+            group_index = findfirst(g -> string(g["group"]) == dominant, groups)
+            group_index === nothing && error("The dominant disorder group '$(dominant)' is not present in the metadata.")
+            n_images = length(groups[group_index]["molecules"])
+            n_conformers = length(conformer_labels)
+            n_densities = n_transitions
+            if crystal_order == "coherent" && !no_couplings
+                # Each monomer retains f, Ξ and one Δ per unordered pair of transitions.
+                n_densities += 1 + n_transitions * (n_transitions + 1) ÷ 2
+            end
+            bytes_per_q = sizeof(Complex{T}) * n_keys * n_densities
+            coefficient_bytes = bytes_per_q * N_q * (n_conformers + n_images)
+            if need_grid
+                coefficient_bytes += sizeof(Complex{T}) * n_transitions *
+                                     N_q * N_theta * N_phi * n_conformers
+            end
+            coefficient_bytes += sizeof(T) * (n_images * n_transitions)^2
+            coefficient_settings = "Reduce spherical.n_q or l_max, select fewer transitions, or use float32."
+            check_memory("the monomer and crystal form-factor coefficients",
+                         coefficient_bytes, coefficient_settings)
 
             println("  $(length(conformer_labels)) conformer(s) ·$(length(transition_indices)) transitions · ℓ_max = $(l_max)")
             println("  q: 0–$(q_max) keV, (n_q, n_θ, n_φ) = ($(N_q), $(N_theta), $(N_phi))")
@@ -566,6 +597,7 @@ function run_crystals(job)
             crystal_times = Pair{String, Float64}[]
             gamma_energies = nothing
             sum_rule_residual = nothing
+            D_otimes = nothing
 
             #Run the crystal computation. Coherent solves the Frenkel exciton Bloch problem and mixes them before
             # squaring, incoherent adds them in intensity with no phases and no mixing.
@@ -616,6 +648,7 @@ function run_crystals(job)
                     rotated_R = rotate_timing.value
                 end
                 push!(stage_times, "rotate R tensors" => rotate_timing.time)
+                rotate_timing = nothing
 
                 # Rotate the dipole terms.
                 if need_q_bc
@@ -759,7 +792,6 @@ function run_crystals(job)
                             rotated_R, rotated_Delta, rotated_Xi,
                             basis, cells, q_grid_invA, l_max, coupling_gaunt_path)
                         crystal_couplings, D_blocks = correction_timing.value
-                        set_D_couplings!(basis, D_blocks)
                         push!(stage_times, "couplings J and D" => correction_timing.time)
                     else
                         tau_of_lambda_i = [basis.images[basis.image_of[lambda_i]].tau
@@ -796,6 +828,10 @@ function run_crystals(job)
                             rotated_Delta_bc, rotated_Xi_bc,
                             q_grid_invA, q_bc_invA, basis.n_transitions, l_max,
                             crystal_long_range, D_parameters)
+                        # The original Δ and Ξ have made both parts of D. Only f is needed
+                        # on the original grid for the band and structure-function calculations.
+                        rotated_Delta = nothing
+                        rotated_Xi = nothing
                         # Use the available grid D and total J(k) to convert the relative SR tolerance to eV.
                         D_scale, J_scale = short_range_scales(
                             crystal_couplings, D_blocks_short_range .+ D_long_range_timing.value,
@@ -809,6 +845,15 @@ function run_crystals(job)
                         missing_points = count(iszero, saved_indices)
                         # If the original grid suffices, keep the SR J and D already computed above.
                         if q_sr != q_grid
+                            # The first set of short-range couplings is replaced by the refined one.
+                            crystal_couplings = nothing
+                            correction_timing = nothing
+                            # Count all refined coefficients and the temporary R tensors used to
+                            # calculate new q points for one conformer.
+                            refined_bytes = bytes_per_q * max((n_conformers + n_images) * length(q_sr),
+                                                              n_conformers * length(q_sr) + 2 * missing_points)
+                            check_memory("the refined Ewald form-factor coefficients", refined_bytes,
+                                         coefficient_settings * " You can also loosen crystal.ewald_epsilon_tot.")
                             sr_timing = @timed begin
                                 # Evaluate only missing q nodes, sharing S_ij between f_s, ΔN and Ξ.
                                 coefficients = [short_range_coefficients(
@@ -829,10 +874,15 @@ function run_crystals(job)
                             push!(stage_times, "SR grid and J/D refinement" => sr_timing.time)
                         end
                         # Add the LR D from the original FF table to the final SR D blocks.
-                        set_D_couplings!(
-                            basis, D_blocks_short_range .+ D_long_range_timing.value)
+                        D_blocks = D_blocks_short_range .+ D_long_range_timing.value
                         push!(stage_times, "Ewald long-range D" => D_long_range_timing.time)
                     end
+                    # Add the TFD blocks after assembling the Coulomb terms and setting their cutoffs.
+                    if use_D_otimes
+                        D_otimes = reshape(T.(system["D_otimes"]), size(D_blocks))
+                        D_blocks .+= D_otimes
+                    end
+                    set_D_couplings!(basis, D_blocks)
                 end
                 no_couplings || push!(crystal_times, "Coupling preparation" => (time_ns() - coupling_started) / 1e9)
 
@@ -942,7 +992,7 @@ function run_crystals(job)
                 coherent_basis = crystal_results.basis
 
                 coherent_path = joinpath(mol_output_dir, "structure_function.h5")
-                h5open(coherent_path, "w") do io
+                write_complete_result(coherent_path, form_factor_signature) do io
                     # Which order (coherent or incoherent) produced this.
                     HDF5.attributes(io)["crystal_order"] = crystal_results.order
 
@@ -991,6 +1041,9 @@ function run_crystals(job)
                     write(crystal_group, "transition_indices", collect(transition_indices))
                     write(crystal_group, "disorder_group", crystal_results.dominant_group)
                     write(crystal_group, "disorder_group_occupancy", crystal_results.dominant_occupancy)
+                    if D_otimes !== nothing
+                        write_quantity(crystal_group, "D_otimes", D_otimes, "eV")
+                    end
 
                     # The split each coupling's Ewald sum was taken at.
                     if crystal_results.ewald_parameters !== nothing && crystal_results.long_range !== nothing
@@ -1034,11 +1087,6 @@ function run_crystals(job)
             @error "Crystal form factor computation failed" molecule=mol_num exception=(error, catch_backtrace())
             push!(failures, string(mol_num))
             continue
-        end
-        result_path = joinpath(mol_output_dir, "structure_function.h5")
-        h5open(result_path, "r+") do io
-            HDF5.attributes(io)["stage_signature"] = form_factor_signature
-            HDF5.attributes(io)["completed"] = true
         end
         if use_gpu
             GC.gc(true)
