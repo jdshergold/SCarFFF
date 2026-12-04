@@ -5,7 +5,7 @@ module ConstructRTensor
 using HDF5
 using SphericalHarmonics
 using Base.Threads
-using LinearAlgebra: mul!
+using LinearAlgebra: mul!, BLAS
 
 include("../../utils/BinEncoding.jl")
 
@@ -13,8 +13,8 @@ using .BinEncoding: decode_bins
 using ...SparseTensors
 using ...FastPowers: fast_i_pow, fast_neg1_pow
 using ...SparseTensors: SparseWTensor, SparseGauntArray, lm_key
-using ...ThreadChunks: chunk_count
-using ...MemoryBudget: check_memory
+using ...ThreadChunks: chunk_count, chunk_range
+using ...MemoryBudget: check_memory, memory_blocks, available_workspace
 
 export construct_R_tensor
 
@@ -54,9 +54,11 @@ const KEV_TO_INV_ANGSTROM = 1.0 / 1.973269804  # Multiplicative factor to conver
 # accounts for the two spin channels, since the transition matrices carry the
 # per-spin-channel X_α and Y_α straight from PySCF.
 const prefactor = 2.0 * 2.0 * (2π)^(5 / 2)
-# Maximum memory used by the real and imaginary blocks of S_{ℓm,ij}(q) together. The full set of
-# Cartesian-term overlap coefficients is generally too large to store, so it is computed in blocks.
-const PAIR_RESPONSE_BYTES = 64 * 1024 * 1024
+# The full set of Cartesian-term overlap coefficients S_{ℓm,ij}(q) is generally too large to
+# store, so it is computed in blocks.
+const BLOCK_WORKSPACE_SHARE = 2
+# At least this many pairs per thread, so the queue below still has something to balance with.
+const MIN_PAIRS_PER_THREAD = 4
 
 @inline function fill_spherical_bessel_column!(
         j_L_matrix::Array{T, 2},
@@ -233,40 +235,51 @@ function build_pair_density_weights(
 
     # W stores only the upper triangle of the Cartesian-term pair matrix. Convert each AO density
     # matrix into weights for those pairs without assuming that the AO matrix itself is symmetric.
-    full_bins = Int[]
-    pair_i = Int[]
-    pair_j = Int[]
-
     # First make a list of the non-empty W bins, since thresholding W may have left empty (i, j) bins.
-    for bin_idx in eachindex(W_tensor.ij_bins)
-        ij_bin = W_tensor.ij_bins[bin_idx]
-        isempty(ij_bin) && continue
+    n_bins = length(W_tensor.ij_bins)
+    n_scan = chunk_count(n_bins, nthreads())
+    scanned = Vector{NTuple{3, Vector{Int}}}(undef, max(n_scan, 0))
+    @sync for scan_idx in 1:n_scan
+        Threads.@spawn begin
+            bins, first_i, first_j = Int[], Int[], Int[]
+            @inbounds for bin_idx in chunk_range(scan_idx, n_scan, n_bins)
+                ij_bin = W_tensor.ij_bins[bin_idx]
+                isempty(ij_bin) && continue
 
-        # All entries in this bin share the same Cartesian-term pair.
-        first_idx = ij_bin[1]
-        push!(full_bins, bin_idx)
-        push!(pair_i, W_tensor.i[first_idx])
-        push!(pair_j, W_tensor.j[first_idx])
+                # All entries in this bin share the same Cartesian-term pair.
+                first_idx = ij_bin[1]
+                push!(bins, bin_idx)
+                push!(first_i, W_tensor.i[first_idx])
+                push!(first_j, W_tensor.j[first_idx])
+            end
+            scanned[scan_idx] = (bins, first_i, first_j)
+        end
     end
+    full_bins = reduce(vcat, (entry[1] for entry in scanned); init = Int[])
+    pair_i = reduce(vcat, (entry[2] for entry in scanned); init = Int[])
+    pair_j = reduce(vcat, (entry[3] for entry in scanned); init = Int[])
 
     # Precompute the density weights once.
     weight_bytes = sizeof(T) * Int128(length(density_matrices)) * length(full_bins)
     check_memory("the AO pair density weights", weight_bytes,
                  "Select fewer transitions, use a smaller basis, or use float32.")
     pair_density_weights = Matrix{T}(undef, length(density_matrices), length(full_bins))
-    @inbounds for pair_idx in eachindex(full_bins)
-        i = pair_i[pair_idx]
-        j = pair_j[pair_idx]
-        orbital_i = cartesian_term_to_orbital[i]
-        orbital_j = cartesian_term_to_orbital[j]
+    n_weight = chunk_count(length(full_bins), nthreads())
+    @sync for weight_idx in 1:n_weight
+        Threads.@spawn @inbounds for pair_idx in chunk_range(weight_idx, n_weight, length(full_bins))
+            i = pair_i[pair_idx]
+            j = pair_j[pair_idx]
+            orbital_i = cartesian_term_to_orbital[i]
+            orbital_j = cartesian_term_to_orbital[j]
 
-        for density_idx in eachindex(density_matrices)
-            density = density_matrices[density_idx]
+            for density_idx in eachindex(density_matrices)
+                density = density_matrices[density_idx]
 
-            # If i = j, return the diagonal element, otherwise the sum across the diagonal.
-            pair_density_weights[density_idx, pair_idx] = i == j ?
-                density[orbital_i, orbital_j] :
-                density[orbital_i, orbital_j] + density[orbital_j, orbital_i]
+                # If i = j, return the diagonal element, otherwise the sum across the diagonal.
+                pair_density_weights[density_idx, pair_idx] = i == j ?
+                    density[orbital_i, orbital_j] :
+                    density[orbital_i, orbital_j] + density[orbital_j, orbital_i]
+            end
         end
     end
     return full_bins, pair_i, pair_j, pair_density_weights
@@ -360,10 +373,8 @@ function construct_R_tensor(
         W_tensor, density_matrices, cartesian_term_to_orbital)
     n_pairs = length(full_bins)
 
-    # Keep the real and imaginary blocks of S within a fixed memory budget.
+    # Size the block from the thread count, then let the machine's free RAM cut it down.
     bytes_per_pair = 2 * n_outputs * sizeof(T)
-    pair_block = min(n_pairs, max(1, PAIR_RESPONSE_BYTES ÷ bytes_per_pair))
-    max_tasks = chunk_count(pair_block, nthreads())
     n_radial = (n_max + 1) * (L_max + 1)
     n_groups = n_keys_pos * n_radial
     # The two m ≥ 0 accumulators coexist with the full complex tensor at the end.
@@ -371,9 +382,14 @@ function construct_R_tensor(
                    (n_keys_pos + (l_max + 1)^2)
     radial_bytes = sizeof(T) * Int128(n_q) * (n_radial + L_max + 2)
     group_bytes = (sizeof(Complex{T}) + sizeof(Int) + sizeof(Bool)) * Int128(n_groups)
-    check_memory("the spherical R tensors", output_bytes + Int128(pair_block) * bytes_per_pair +
-                 max_tasks * (radial_bytes + group_bytes),
-                 "Reduce spherical.n_q or l_max, select fewer transitions, or use float32.")
+    least_pairs = min(n_pairs, MIN_PAIRS_PER_THREAD * nthreads())
+    max_tasks = chunk_count(least_pairs, nthreads())
+    share = available_workspace() ÷ BLOCK_WORKSPACE_SHARE ÷ bytes_per_pair
+    preferred_block = clamp(Int(min(share, Int128(n_pairs))), least_pairs, n_pairs)
+    pair_block = memory_blocks("the spherical R tensors",
+                               output_bytes + max_tasks * (radial_bytes + group_bytes),
+                               bytes_per_pair, preferred_block,
+                               "Reduce spherical.n_q or l_max, select fewer transitions, or use float32.")
     response_real = Matrix{T}(undef, n_outputs, pair_block)
     response_imag = Matrix{T}(undef, n_outputs, pair_block)
 
@@ -408,6 +424,10 @@ function construct_R_tensor(
     R_pos_imag = zeros(T, n_densities, n_outputs)
     typed_half = T(0.5)
 
+    # The tasks below call BLAS themselves, so keep BLAS serial while they run.
+    blas_threads = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+
     # Work through the Cartesian pairs in blocks to reduce memory usage.
     for pair_start in 1:pair_block:n_pairs
         # Catch the last incomplete block.
@@ -417,8 +437,14 @@ function construct_R_tensor(
         # Restrict the reusable arrays to the active block and clear their previous values.
         real_block = @view response_real[:, 1:n_block]
         imag_block = @view response_imag[:, 1:n_block]
-        fill!(real_block, zero(T))
-        fill!(imag_block, zero(T))
+        n_clear = chunk_count(n_block, nthreads())
+        @sync for clear_idx in 1:n_clear
+            Threads.@spawn begin
+                columns = chunk_range(clear_idx, n_clear, n_block)
+                fill!(@view(real_block[:, columns]), zero(T))
+                fill!(@view(imag_block[:, columns]), zero(T))
+            end
+        end
 
         # Thread over the (i, j) pairs in this block. Each pair writes to its own column of S.
         # The pairs are handed out one at a time from a shared counter rather than split up front,
@@ -566,33 +592,56 @@ function construct_R_tensor(
 
         # Combine every density-like matrix with the completed block of S coefficients.
         # The syntax is mul(C, A, B, alpha, beta) does C = α * A * B + β * C, so this adds A * B to C.
-        mul!(R_pos_real, density_block, transpose(real_block), one(T), one(T))
-        mul!(R_pos_imag, density_block, transpose(imag_block), one(T), one(T))
+        # Each task writes a different slice of the output columns, so the reduction threads on any machine
+        # rather than inheriting whatever thread count the BLAS library was configured with.
+        n_reduce = chunk_count(n_outputs, nthreads())
+        @sync for reduce_idx in 1:n_reduce
+            Threads.@spawn begin
+                outputs = chunk_range(reduce_idx, n_reduce, n_outputs)
+                mul!(@view(R_pos_real[:, outputs]), density_block,
+                     transpose(@view(real_block[outputs, :])), one(T), one(T))
+                mul!(@view(R_pos_imag[:, outputs]), density_block,
+                     transpose(@view(imag_block[outputs, :])), one(T), one(T))
+            end
+        end
     end
+
+    BLAS.set_num_threads(blas_threads)
+
+    # The blocks are finished with, and they are the largest arrays here, so release them before
+    # the stages that follow ask the budget what is left.
+    response_real = Matrix{T}(undef, 0, 0)
+    response_imag = Matrix{T}(undef, 0, 0)
+    GC.gc(true)
 
     # Allocate the final full-m tensor and apply the common plane-wave and spin prefactor while copying
     # over the directly evaluated m ≥ 0 coefficients.
     R_tensor = Array{Complex{T}}(undef, n_densities, n_q, (l_max + 1)^2)
     scale = T(prefactor)
-    @inbounds for l in 0:l_max
-        full_key_base = l * l + l + 1
-        pos_key_base = (l * (l + 1)) ÷ 2 + 1
-        for m in 0:l
-            pos_key = pos_key_base + m
-            full_key = full_key_base + m
-            sign = fast_neg1_pow(m - l, T) # (-1)^(m-l).
-            output_base = (pos_key - 1) * n_q
+    # Different l write different keys of R_tensor, so the copy can be split over l without two
+    # threads ever writing the same entry.
+    n_assemble = chunk_count(l_max + 1, nthreads())
+    @sync for assemble_idx in 1:n_assemble
+        Threads.@spawn @inbounds for l in (chunk_range(assemble_idx, n_assemble, l_max + 1) .- 1)
+            full_key_base = l * l + l + 1
+            pos_key_base = (l * (l + 1)) ÷ 2 + 1
+            for m in 0:l
+                pos_key = pos_key_base + m
+                full_key = full_key_base + m
+                sign = fast_neg1_pow(m - l, T) # (-1)^(m-l).
+                output_base = (pos_key - 1) * n_q
 
-            for q_idx in 1:n_q
-                output_idx = output_base + q_idx
-                @simd for density_idx in 1:n_densities
-                    value = scale * Complex{T}(R_pos_real[density_idx, output_idx],
-                                               R_pos_imag[density_idx, output_idx])
-                    R_tensor[density_idx, q_idx, full_key] = value
+                for q_idx in 1:n_q
+                    output_idx = output_base + q_idx
+                    @simd for density_idx in 1:n_densities
+                        value = scale * Complex{T}(R_pos_real[density_idx, output_idx],
+                                                   R_pos_imag[density_idx, output_idx])
+                        R_tensor[density_idx, q_idx, full_key] = value
 
-                    # Fill in the m < 0 for free.
-                    if m > 0
-                        R_tensor[density_idx, q_idx, full_key_base - m] = sign * conj(value)
+                        # Fill in the m < 0 for free.
+                        if m > 0
+                            R_tensor[density_idx, q_idx, full_key_base - m] = sign * conj(value)
+                        end
                     end
                 end
             end

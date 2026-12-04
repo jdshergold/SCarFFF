@@ -1,6 +1,8 @@
 module ReadBasisSet
 
 using HDF5
+using Base.Threads
+using LinearAlgebra: BLAS, mul!
 
 include("DensityMatrices.jl")
 using .DensityMatrices: build_T_gs, build_T_gg,
@@ -453,16 +455,34 @@ function build_Delta_T_matrices(
     pairs = build_transition_pairs(length(transition_indices))
     Delta_T_matrices = Vector{Array{T, 2}}(undef, length(pairs.transitions_of_pair))
 
-    for (pair, (s, t)) in enumerate(pairs.transitions_of_pair)
-        state_s = transition_indices[s]
-        state_t = transition_indices[t]
-        Delta = build_Delta_T(
-            mol.X_states[state_s], mol.Y_states[state_s],
-            mol.X_states[state_t], mol.Y_states[state_t],
-            mol.C_o, mol.C_v)
-        Delta_T_matrices[pair] = to_real_density(
-            Delta, T; label = "Δ density matrix for states ($(state_s), $(state_t))")
+    # The amplitudes and coefficients are real for the RKS calculations we are given, so check that
+    # once here rather than on every pair's output, and then work in real rather than complex
+    # arithmetic, which costs a quarter of the multiplies for the same result.
+    C_o = to_real_density(mol.C_o, T; label = "occupied MO coefficients")
+    C_v = to_real_density(mol.C_v, T; label = "virtual MO coefficients")
+    X = [to_real_density(mol.X_states[state], T; label = "X amplitudes of state $(state)")
+         for state in transition_indices]
+    Y = [to_real_density(mol.Y_states[state], T; label = "Y amplitudes of state $(state)")
+         for state in transition_indices]
+
+    # B^(ts) = X^(t)ᵀ X^(s) + Y^(s)ᵀ Y^(t) makes C_v B^(ts) C_v† = V_t V_sᵀ + W_s W_tᵀ, with
+    # V_s = C_v X^(s)ᵀ and W_s = C_v Y^(s)ᵀ, which only depend on one state, so we can reuse them.
+    V = [C_v * transpose(x) for x in X]
+    W = [C_v * transpose(y) for y in Y]
+
+    # Each pair writes a different element of Delta_T_matrices and only reads the factors above, so
+    # no two threads write the same memory. Each pair calls BLAS, so keep BLAS serial while they run.
+    blas_threads = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+    @threads for pair in eachindex(pairs.transitions_of_pair)
+        s, t = pairs.transitions_of_pair[pair]
+        A_ts = X[s] * transpose(X[t]) + Y[t] * transpose(Y[s])
+        Delta = V[t] * transpose(V[s])
+        mul!(Delta, W[s], transpose(W[t]), one(T), one(T))
+        mul!(Delta, C_o * A_ts, transpose(C_o), -one(T), one(T))
+        Delta_T_matrices[pair] = Delta
     end
+    BLAS.set_num_threads(blas_threads)
 
     return Delta_T_matrices
 end

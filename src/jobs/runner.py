@@ -363,8 +363,10 @@ def run_job(job):
                     elapsed = perf_counter() - tfd_started
                     tfd_time += elapsed
                     print(f'  D_otimes: {elapsed:.1f} s', flush=True)
-                    # Julia reshapes the blocks in column-major order.
-                    calculation['D_otimes'] = D_otimes.ravel(order='F').tolist()
+                    # Kept flat, because Julia reshapes the blocks in column-major order.
+                    with h5py.File(directory / 'tfd.h5', 'w') as handle:
+                        handle.create_dataset('D_otimes', data=D_otimes.ravel(order='F'))
+                    calculation['D_otimes_path'] = str(directory / 'tfd.h5')
                 work.append(calculation)
         except Exception as error:
             # Carry on to the next system, leaving a marker if its TD-DFT is the part that broke.

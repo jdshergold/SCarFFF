@@ -879,7 +879,8 @@ function run_crystals(job)
                     end
                     # Add the TFD blocks after assembling the Coulomb terms and setting their cutoffs.
                     if use_D_otimes
-                        D_otimes = reshape(T.(system["D_otimes"]), size(D_blocks))
+                        flat = h5open(io -> read(io, "D_otimes"), system["D_otimes_path"], "r")
+                        D_otimes = reshape(T.(flat), size(D_blocks))
                         D_blocks .+= D_otimes
                     end
                     set_D_couplings!(basis, D_blocks)

@@ -107,12 +107,17 @@ def run_julia(command, settings):
     with subprocess.Popen(command, stdin=subprocess.PIPE, text=True,
                           start_new_session=os.name == 'posix') as worker:
         try:
+            # A retried communicate() never resumes an unfinished write, so finish it here.
+            try:
+                worker.stdin.write(settings)
+                worker.stdin.close()
+            except BrokenPipeError:
+                pass
             while True:
                 try:
-                    worker.communicate(input=settings, timeout=0.2)
-                    return worker.returncode, None
+                    return worker.wait(timeout=0.2), None
                 except subprocess.TimeoutExpired:
-                    settings = None
+                    pass
                 free, total = available_memory(limits)
                 # The larger working reserve is applied before allocations in Julia.
                 if free < min(512 * 2**20, total // 8) and worker.poll() is None:
