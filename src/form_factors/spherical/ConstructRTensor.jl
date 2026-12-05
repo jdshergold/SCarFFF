@@ -492,9 +492,11 @@ function construct_R_tensor(
                     # Compute the Gaussian exp(-σ_{ij}²q²/2) and spherical Bessel functions
                     # j_L(qR_{ij}) across the q grid.
                     @inbounds for q_idx in 1:n_q
-                        gaussian[q_idx] = exp(-typed_half * sigma_sq * q_powers[3, q_idx])
-                        fill_spherical_bessel_column!(jL, jL_miller, q_idx,
-                                                      q_grid_invA[q_idx] * R_mod, L_max)
+                        # Squared here rather than read from q_powers, which only has a q² row when
+                        # the W tensor reaches n_max ≥ 2.
+                        q = q_grid_invA[q_idx]
+                        gaussian[q_idx] = exp(-typed_half * sigma_sq * q * q)
+                        fill_spherical_bessel_column!(jL, jL_miller, q_idx, q * R_mod, L_max)
                     end
 
                     # Loop over all non-zero W entries belonging to this Cartesian pair, summing the

@@ -406,7 +406,8 @@ def integrate_V_otimes(molecule, C_o, environment, grid_level):
 
     # Each batch adds Φᵀ diag(w v_otimes) Φ and touches nothing else, so the batches run in parallel
     # with a matrix each, summed at the end. Keep OMP serial inside, since every batch calls BLAS.
-    n_workers = max(1, lib.num_threads())
+    # The integration stops scaling well before 32 threads, so cap it.
+    n_workers = max(1, min(lib.num_threads(), 32))
     buffers = {}
     buffers_lock = Lock()
 

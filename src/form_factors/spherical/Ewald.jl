@@ -408,11 +408,14 @@ struct EwaldLongRangeBuffers{T<:AbstractFloat, C}
 
     # Fields:
     - f_image::Vector{Complex{T}}: The phase-shifted molecular amplitudes f_{λ_i}(Q).
+    - f_stack::Matrix{Complex{T}}: One column of √w f_{λ_i}(Q) per accepted Q, so the sum over Q
+      becomes a single rank-k update rather than one rank-1 update each.
     - harmonics::Vector{Complex{T}}: Y_ℓ^μ(Q̂) flattened onto the table's key ordering.
     - image_phases::Vector{Complex{T}}: exp(i Q . τ) for each molecule in the cell.
     - Ylm_cache::C: The spherical harmonic cache, sized to the ℓ ceiling of the sub-table.
     """
     f_image::Vector{Complex{T}}
+    f_stack::Matrix{Complex{T}}
     harmonics::Vector{Complex{T}}
     image_phases::Vector{Complex{T}}
     Ylm_cache::C
@@ -422,6 +425,7 @@ function EwaldLongRangeBuffers(data::EwaldLongRangeData{T}) where {T<:AbstractFl
     cache = SphericalHarmonics.cache(data.l_max_lr, SphericalHarmonics.FullRange)
     return EwaldLongRangeBuffers{T, typeof(cache)}(
         Vector{Complex{T}}(undef, length(data.image_of)),
+        Matrix{Complex{T}}(undef, length(data.image_of), length(data.G_vectors)),
         Vector{Complex{T}}(undef, (data.l_max_lr + 1)^2),
         Vector{Complex{T}}(undef, length(data.tau)),
         cache,
@@ -1151,6 +1155,7 @@ end
     l_max_lr = data.l_max_lr
     n_keys_lr = size(data.f_table, 1)
     f_image = buffers.f_image
+    f_stack = buffers.f_stack
     harmonics = buffers.harmonics
     f_table = data.f_table
     f_tangent = data.f_tangent
@@ -1158,6 +1163,7 @@ end
     # Fold to the 1BZ.
     k_folded, _ = fold_to_bz(data.lattice, k)
 
+    accepted = 0
     @inbounds for G in data.G_vectors
         # Find Q = k + G. The cutoff goes on |Q|, not |G|, because the Gaussian weight that sets
         # the truncation error is exp(-Q²/4κ²).
@@ -1218,10 +1224,18 @@ end
             f_image[lambda_i] *= buffers.image_phases[data.image_of[lambda_i]]
         end
 
-        # Accumulate weight * f_image f_image^† into the upper triangle ('U') of H.
+        # The weight is positive, so √weight can go into the column and the sum over Q below is
+        # Σ_Q (√w f)(√w f)^†, which is one rank-k update instead of a rank-1 update per Q.
         weight = data.prefactor * exp(-(Q_norm / (2 * data.kappa))^2) / (Q_norm * Q_norm)
-        BLAS.her!('U', weight, f_image, H)
+        root_weight = sqrt(weight)
+        accepted += 1
+        @inbounds for lambda_i in 1:n_lambda_i
+            f_stack[lambda_i, accepted] = root_weight * f_image[lambda_i]
+        end
     end
+
+    # Add every Q at once, reading and writing H once rather than once per Q.
+    accepted == 0 || BLAS.herk!('U', 'N', one(T), view(f_stack, :, 1:accepted), one(T), H)
 
     return nothing
 end
